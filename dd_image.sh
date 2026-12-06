@@ -89,9 +89,21 @@ if [ "${ZERO_FILL}" = "true" ]; then
     if [ "$day_of_month" -le "$SCRIPT_INTERVAL_DAYS" ]; then
         echo "Zeroing free space (monthly, within first $SCRIPT_INTERVAL_DAYS days)..."
         FILLFILE="/zero.fill"
-        dd if=/dev/zero of="$FILLFILE" bs=1M status=progress || true
-        rm -f "$FILLFILE"
-        echo "Zeroing complete."
+        RESERVE_GB="${ZERO_FILL_RESERVE_GB:-20}"
+        # Free space for non-root users, in MiB; leave RESERVE_GB untouched
+        avail_mb=$(df --output=avail -BM / | tail -1 | tr -dc 0-9)
+        fill_mb=$(( avail_mb - RESERVE_GB * 1024 ))
+        if [ "$fill_mb" -gt 0 ]; then
+            # On abort: remove the fill file, then run the normal cleanup with the original exit code
+            trap 'rc=$?; rm -f "$FILLFILE"; (exit $rc); cleanup' EXIT INT TERM
+            dd if=/dev/zero of="$FILLFILE" bs=1M count="$fill_mb" status=progress || true
+            sync
+            rm -f "$FILLFILE"
+            trap 'cleanup' EXIT INT TERM
+            echo "Zeroing complete: ${fill_mb} MiB written, ${RESERVE_GB} GiB left free."
+        else
+            echo "Zeroing skipped: only ${avail_mb} MiB free (reserve ${RESERVE_GB} GiB)."
+        fi
     fi
 fi
 
