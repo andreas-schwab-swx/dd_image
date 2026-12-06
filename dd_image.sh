@@ -55,19 +55,28 @@ email() {
     fi
 }
 
-# Cleanup function
-cleanup() {
-    if [ $? -ne 0 ]; then
-        echo "Error: $BACKUP_FILENAME"
+# Reason for a failure, shown in the log and the mail subject
+FAIL_REASON=""
 
-        rm -f "$MOUNT_DIR/$BACKUP_FILENAME" 2>/dev/null
-        email "DD Image Backup FAILED" "ERROR"
+# Cleanup function: runs once, on EXIT; the exit status decides SUCCESS/FAILED
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ]; then
+        echo "Error: $BACKUP_FILENAME (exit $rc${FAIL_REASON:+, $FAIL_REASON})"
+
+        # Remove a partial image only from the mounted Storage Box
+        if mountpoint -q "$MOUNT_DIR"; then
+            rm -f "$MOUNT_DIR/$BACKUP_FILENAME" 2>/dev/null
+        fi
+        email "DD Image Backup FAILED${FAIL_REASON:+ ($FAIL_REASON)}" "ERROR (exit $rc)"
     else
         echo "Success: $BACKUP_FILENAME"
 
         email "DD Image Backup SUCCESS" "SUCCESS"
     fi
     fusermount -u "$MOUNT_DIR" 2>/dev/null || true
+    exit "$rc"
 }
 
 # Check if disk device exists
@@ -77,8 +86,17 @@ cleanup() {
 mkdir -p "$MOUNT_DIR"
 sshfs "$REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH" "$MOUNT_DIR" -o cache=yes,cache_timeout=1,reconnect,ServerAliveInterval=15
 
-# Set trap for cleanup on exit, interrupt, or termination
-trap 'cleanup' EXIT INT TERM
+# Cleanup on exit; signals exit with their conventional status so EXIT runs once
+trap 'cleanup' EXIT
+trap 'FAIL_REASON="interrupted"; exit 130' INT
+trap 'FAIL_REASON="terminated"; exit 143' TERM
+
+# The image must go to the Storage Box, never to the local disk
+if ! mountpoint -q "$MOUNT_DIR" || [ "$(findmnt -n -o FSTYPE --target "$MOUNT_DIR")" != "fuse.sshfs" ]; then
+    FAIL_REASON="Storage Box not mounted at $MOUNT_DIR"
+    echo "Error: $FAIL_REASON"
+    exit 1
+fi
 
 # Delete backups older than retention days
 find "$MOUNT_DIR" -name "image-*.img.xz" -mtime +$RETENTION_DAYS -delete 2>/dev/null || true
@@ -95,11 +113,11 @@ if [ "${ZERO_FILL}" = "true" ]; then
         fill_mb=$(( avail_mb - RESERVE_GB * 1024 ))
         if [ "$fill_mb" -gt 0 ]; then
             # On abort: remove the fill file, then run the normal cleanup with the original exit code
-            trap 'rc=$?; rm -f "$FILLFILE"; (exit $rc); cleanup' EXIT INT TERM
+            trap 'rc=$?; rm -f "$FILLFILE"; (exit $rc); cleanup' EXIT
             dd if=/dev/zero of="$FILLFILE" bs=1M count="$fill_mb" status=progress || true
             sync
             rm -f "$FILLFILE"
-            trap 'cleanup' EXIT INT TERM
+            trap 'cleanup' EXIT
             echo "Zeroing complete: ${fill_mb} MiB written, ${RESERVE_GB} GiB left free."
         else
             echo "Zeroing skipped: only ${avail_mb} MiB free (reserve ${RESERVE_GB} GiB)."
@@ -112,7 +130,18 @@ sync
 
 # Start backup process
 start_time=$(date +%s)
+set -o pipefail
 dd if="$DISK_DEVICE" bs=128M status=progress | mbuffer -m 1G -q | zstd -T3 -3 > "$MOUNT_DIR/$BACKUP_FILENAME"
+pipe_status=("${PIPESTATUS[@]}")
+set +o pipefail
 duration=$(($(date +%s) - start_time))
 size=$(ls -lh "$MOUNT_DIR/$BACKUP_FILENAME" 2>/dev/null | awk '{print $5}')
 echo "zstd: ${size:-0} in ${duration}s"
+
+# Success only if every part of the pipeline exited 0
+if [ "${pipe_status[0]}" -ne 0 ] || [ "${pipe_status[1]}" -ne 0 ] || [ "${pipe_status[2]}" -ne 0 ]; then
+    FAIL_REASON="dd=${pipe_status[0]} mbuffer=${pipe_status[1]} zstd=${pipe_status[2]}"
+    echo "Error: pipeline failed: $FAIL_REASON"
+    exit 1
+fi
+exit 0
