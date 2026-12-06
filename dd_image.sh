@@ -1,4 +1,13 @@
 #!/bin/bash
+# Usage: dd_image.sh                      weekly disk image + image retention
+#        dd_image.sh --retention-dry-run  mount, list what retention would delete, unmount
+
+RETENTION_DRY_RUN=false
+case "${1:-}" in
+    "") ;;
+    --retention-dry-run) RETENTION_DRY_RUN=true ;;
+    *) echo "Unknown option: $1"; exit 2 ;;
+esac
 
 # Lock file for preventing parallel execution
 exec 200>/var/lock/dd_image.lock
@@ -13,6 +22,7 @@ source "$CONFIG_FILE"
 CURRENT_DATE=$(date +"%Y-%m-%d-%H-%M")
 BACKUP_FILENAME="image-$CURRENT_DATE.img.zst"  # Generate backup filename
 LOGFILE="$LOG_DIR/image-$CURRENT_DATE.log"    # Generate log filename
+[ "$RETENTION_DRY_RUN" = true ] && LOGFILE="$LOG_DIR/retention-dry-run-$CURRENT_DATE.log"
 
 # Create log directory and remove old logs
 mkdir -p "$LOG_DIR"
@@ -62,6 +72,10 @@ FAIL_REASON=""
 cleanup() {
     local rc=$?
     trap - EXIT
+    if [ "$RETENTION_DRY_RUN" = true ]; then
+        fusermount -u "$MOUNT_DIR" 2>/dev/null || true
+        exit "$rc"
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "Error: $BACKUP_FILENAME (exit $rc${FAIL_REASON:+, $FAIL_REASON})"
 
@@ -77,6 +91,55 @@ cleanup() {
     fi
     fusermount -u "$MOUNT_DIR" 2>/dev/null || true
     exit "$rc"
+}
+
+# Image retention: keep every image of the last KEEP_RECENT_DAYS days (default 92);
+# of older images keep only the first image of each calendar month. The date is
+# taken from the file name image-YYYY-MM-DD-HH-MM.img.zst; other files are ignored.
+# Prints one line per image: KEEP|DELETE <name> <date> <bytes> <reason>
+retention_plan() {
+    local cutoff last_month="" name size d m
+    cutoff=$(date -d "-${KEEP_RECENT_DAYS:-92} days" +%F) || return 1
+    find "$MOUNT_DIR" -maxdepth 1 -type f -name 'image-*.img.zst' -printf '%f %s\n' | sort |
+    while read -r name size; do
+        [[ "$name" =~ ^image-([0-9]{4})-([0-9]{2})-([0-9]{2})-[0-9]{2}-[0-9]{2}\.img\.zst$ ]] || continue
+        d="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+        m="${d:0:7}"
+        if [ "$m" != "$last_month" ]; then
+            last_month="$m"
+            echo "KEEP $name $d $size first-of-month"
+        elif [ "$name" = "$BACKUP_FILENAME" ] || [[ ! "$d" < "$cutoff" ]]; then
+            echo "KEEP $name $d $size recent"
+        else
+            echo "DELETE $name $d $size"
+        fi
+    done
+}
+
+# apply_retention dry-run|delete
+apply_retention() {
+    local mode="$1" plan action name d size reason n=0 total=0
+    mountpoint -q "$MOUNT_DIR" || { echo "Retention skipped: Storage Box not mounted"; return 1; }
+    plan=$(retention_plan) || { echo "Retention skipped: could not build the list"; return 1; }
+    echo "Retention ($mode): keep all images since $(date -d "-${KEEP_RECENT_DAYS:-92} days" +%F), older ones: first image of each month"
+    while read -r action name d size reason; do
+        [ -n "$name" ] || continue
+        if [ "$action" = KEEP ]; then
+            [ "$mode" = dry-run ] && printf 'Keep:   %s  %s  %7.1f GB  (%s)\n' "$name" "$d" "$(awk "BEGIN{print $size/1e9}")" "$reason"
+            continue
+        fi
+        n=$((n + 1)); total=$((total + size))
+        if [ "$mode" = delete ]; then
+            if rm -f -- "$MOUNT_DIR/$name"; then
+                echo "Deleted: $name"
+            else
+                echo "Warning: could not delete $name"
+            fi
+        else
+            printf 'Delete: %s  %s  %7.1f GB\n' "$name" "$d" "$(awk "BEGIN{print $size/1e9}")"
+        fi
+    done <<< "$plan"
+    printf 'Retention (%s): %d images, %.2f TB\n' "$mode" "$n" "$(awk "BEGIN{print $total/1e12}")"
 }
 
 # Check if disk device exists
@@ -98,8 +161,11 @@ if ! mountpoint -q "$MOUNT_DIR" || [ "$(findmnt -n -o FSTYPE --target "$MOUNT_DI
     exit 1
 fi
 
-# Delete backups older than retention days
-find "$MOUNT_DIR" -name "image-*.img.xz" -mtime +$RETENTION_DAYS -delete 2>/dev/null || true
+# Dry run: list what retention would delete, then stop (no zero-fill, no dd, no mail)
+if [ "$RETENTION_DRY_RUN" = true ]; then
+    apply_retention dry-run
+    exit $?
+fi
 
 # Zero free space with dd if within first SCRIPT_INTERVAL_DAYS of the month
 if [ "${ZERO_FILL}" = "true" ]; then
@@ -144,4 +210,7 @@ if [ "${pipe_status[0]}" -ne 0 ] || [ "${pipe_status[1]}" -ne 0 ] || [ "${pipe_s
     echo "Error: pipeline failed: $FAIL_REASON"
     exit 1
 fi
+
+# Retention only after a successful image; its errors never fail the backup
+apply_retention delete || echo "Warning: retention did not run"
 exit 0

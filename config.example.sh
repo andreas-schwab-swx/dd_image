@@ -12,7 +12,8 @@ REMOTE_PATH="/path/to/your/backup/directory"  # Target directory on the remote s
 
 # Backup configuration
 DISK_DEVICE="/dev/vda"        # Block device to backup (e.g. /dev/sda, /dev/nvme0n1)
-RETENTION_DAYS=60              # Number of days to keep backups
+RETENTION_DAYS=60              # Number of days to keep log files
+KEEP_RECENT_DAYS=92            # Keep every image of these days; older: first image of each month
 ZERO_FILL=false                # true: overwrite free space with zeros (improves compression, takes longer)
 SCRIPT_INTERVAL_DAYS=7         # Interval (in days) how often the script typically runs (for zero-fill logic)
 
